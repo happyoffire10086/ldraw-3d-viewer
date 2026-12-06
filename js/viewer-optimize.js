@@ -86,19 +86,35 @@
               for (var w = 3; w < itemSize; w++) mergedArray[o + w] = src[p + w];
             }
           } else {
-            // normal：逆转置变换 + 归一化
-            var nm = normalMatrixElements(e);
-            var n00 = nm[0], n01 = nm[1], n02 = nm[2];
-            var n10 = nm[3], n11 = nm[4], n12 = nm[5];
-            var n20 = nm[6], n21 = nm[7], n22 = nm[8];
+            // normal：逆转置变换 + 归一化。rigid（det=±1）时逆转置=旋转本身、模长不变，
+            // 跳过 sqrt 归一化（省每顶点 1 次 sqrt + 3 次除法）。
+            // 注意变量名带 _m 前缀，避免与外层循环变量 a、g 冲突。
+            var _m0 = e[0], _m1 = e[4], _m2 = e[8];
+            var _m3 = e[1], _m4 = e[5], _m5 = e[9];
+            var _m6 = e[2], _m7 = e[6], _m8 = e[10];
+            var detN = _m0 * (_m4 * _m8 - _m5 * _m7) - _m1 * (_m3 * _m8 - _m5 * _m6) + _m2 * (_m3 * _m7 - _m4 * _m6);
+            var isRigid = Math.abs(Math.abs(detN) - 1) < 1e-3;
+            var n00, n01, n02, n10, n11, n12, n20, n21, n22;
+            if (isRigid) {
+              n00 = _m0; n01 = _m1; n02 = _m2;
+              n10 = _m3; n11 = _m4; n12 = _m5;
+              n20 = _m6; n21 = _m7; n22 = _m8;
+            } else {
+              var nm = normalMatrixElements(e);
+              n00 = nm[0]; n01 = nm[1]; n02 = nm[2];
+              n10 = nm[3]; n11 = nm[4]; n12 = nm[5];
+              n20 = nm[6]; n21 = nm[7]; n22 = nm[8];
+            }
             for (var j = 0; j < cnt; j++) {
               var p = j * itemSize;
               var x = src[p], y = src[p + 1], z = src[p + 2];
               var nx = n00 * x + n01 * y + n02 * z;
               var ny = n10 * x + n11 * y + n12 * z;
               var nz = n20 * x + n21 * y + n22 * z;
-              var len = Math.sqrt(nx * nx + ny * ny + nz * nz);
-              if (len > 0) { nx /= len; ny /= len; nz /= len; }
+              if (!isRigid) {
+                var len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+                if (len > 0) { nx /= len; ny /= len; nz /= len; }
+              }
               var o = (off + j) * itemSize;
               mergedArray[o] = nx; mergedArray[o + 1] = ny; mergedArray[o + 2] = nz;
               for (var w = 3; w < itemSize; w++) mergedArray[o + w] = src[p + w];
@@ -123,8 +139,8 @@
         var gi = items[k].srcGeom;
         totalIdx += gi.index ? gi.index.count : gi.attributes.position.count;
       }
-      var IdxCtor = first.index.array.constructor;
-      var mergedIdx = new IdxCtor(totalIdx);
+      // 普通 Array 填充，直接交给 setIndex（three.js 按实际最大值自动选 Uint16/Uint32）。
+      var mergedIdx = new Array(totalIdx);
       var idxOff = 0, vertOff = 0;
       for (var k = 0; k < items.length; k++) {
         var gi = items[k].srcGeom;
@@ -139,12 +155,70 @@
         }
         vertOff += cnt;
       }
-      merged.setIndex(new first.index.constructor(mergedIdx, 1));
+      merged.setIndex(mergedIdx);
     }
 
     merged.computeBoundingSphere();
     merged.computeBoundingBox();
     return merged;
+  }
+
+  var weldedCache = new Map();
+  // 焊接非 indexed、无 uv 的三角形几何：按量化位置去重顶点 + 累加法线 + 建 index。
+  // 6203 个 clg003a 实例共享同一非共享几何（4593 顶点 = 1531 面 × 3），焊接一次
+  // →约几百顶点 + index，merge 时每实例只变换几百顶点 + 拷贝 index，顶点量降约 9 倍。
+  function weldGeometry(geom) {
+    if (!geom || geom.index || (geom.attributes && geom.attributes.uv)) return geom;
+    var cached = weldedCache.has(geom.uuid);
+    if (cached) return weldedCache.get(geom.uuid) || geom;
+
+    var pos = geom.attributes.position;
+    var nrm = geom.attributes.normal;
+    if (!pos || !nrm) return geom;
+    var count = pos.count;
+    var itemSize = pos.itemSize;
+    var posArr = pos.array;
+    var nrmArr = nrm.array;
+    var R = 10000; // 1e-4 精度，比 LDraw 3 位小数更细，避免误并不同顶点
+
+    var map = new Map();
+    var newPos = [];
+    var newNrm = [];
+    var index = new Array(count);
+    for (var i = 0; i < count; i++) {
+      var p = i * itemSize;
+      var x = posArr[p], y = posArr[p + 1], z = posArr[p + 2];
+      var key = Math.round(x * R) + ',' + Math.round(y * R) + ',' + Math.round(z * R);
+      var slot = map.get(key);
+      if (slot !== undefined) {
+        newNrm[slot * 3] += nrmArr[p];
+        newNrm[slot * 3 + 1] += nrmArr[p + 1];
+        newNrm[slot * 3 + 2] += nrmArr[p + 2];
+        index[i] = slot;
+      } else {
+        var idx = newPos.length / 3;
+        map.set(key, idx);
+        newPos.push(x, y, z);
+        newNrm.push(nrmArr[p], nrmArr[p + 1], nrmArr[p + 2]);
+        index[i] = idx;
+      }
+    }
+    for (var j = 0; j < newNrm.length; j += 3) {
+      var l = Math.sqrt(newNrm[j] * newNrm[j] + newNrm[j + 1] * newNrm[j + 1] + newNrm[j + 2] * newNrm[j + 2]);
+      if (l > 0) { newNrm[j] /= l; newNrm[j + 1] /= l; newNrm[j + 2] /= l; }
+    }
+
+    // 仅当去重后顶点数 < 原顶点数 60% 时才焊接（扇形/共享顶点几何收益大；
+    // 标准砖顶点几乎不重复，焊接反而因 index 拷贝变慢）。
+    var uniq = newPos.length / 3;
+    if (uniq >= count * 0.6) { weldedCache.set(geom.uuid, null); return geom; }
+
+    var w = new geom.constructor();
+    w.setAttribute('position', new pos.constructor(new Float32Array(newPos), itemSize));
+    w.setAttribute('normal', new nrm.constructor(new Float32Array(newNrm), itemSize));
+    w.setIndex(index); // 普通 Array，three.js 自动包装为 Uint16/Uint32BufferAttribute
+    weldedCache.set(geom.uuid, w);
+    return w;
   }
 
   function mergeGroups(group, items) {
@@ -190,7 +264,7 @@
         var trans = !!(mat && (mat.transparent || (mat.opacity !== undefined && mat.opacity < 1)));
         var side = mat ? mat.side : 0;
         tris.push({
-          srcGeom: obj.geometry,
+          srcGeom: weldGeometry(obj.geometry),
           rel: rel,
           key: colorHex(c) + '|' + (trans ? '1' : '0') + '|' + side,
           mat: mat,
