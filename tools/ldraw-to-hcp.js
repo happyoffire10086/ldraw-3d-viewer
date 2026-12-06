@@ -151,6 +151,104 @@ function flattenLeaves(text) {
   return leaves;
 }
 
+// ---------- 展平单个 .dat 零件：递归展开其 `1` 子引用到叶子三角形/四边形/线 ----------
+// 用于「同一复杂零件被引用上千次」时，避免 LDRLoader 每实例重复展开子零件树。
+// resolvePart(fileName) → 返回子零件文本（含递归），或 null（不可解析，保留原引用）。
+// 处理 BFC：跟踪镜像矩阵(det<0)与 `0 BFC INVERTNEXT`，把翻转面顶点反转，输出统一 CCW。
+function flattenPart(text, resolvePart) {
+  const out = [];
+  const stats = { tri: 0, quad: 0, line: 0, cond: 0, unresolved: 0 };
+  const round6 = (n) => Math.round(n * 1e6) / 1e6;
+
+  // 点变换（列向量约定）
+  function tp(M, x, y, z) {
+    return [
+      round6(M.a * x + M.b * y + M.c * z + M.x),
+      round6(M.d * x + M.e * y + M.f * z + M.y),
+      round6(M.g * x + M.h * y + M.i * z + M.z),
+    ];
+  }
+  // 3×3 行列式（判镜像）
+  function det3(M) {
+    return M.a * (M.e * M.i - M.f * M.h) - M.b * (M.d * M.i - M.f * M.g) + M.c * (M.d * M.h - M.e * M.g);
+  }
+  // 解析零件 BFC 声明：返回 'cw' | null（默认 ccw）
+  function partWinding(partText) {
+    for (const line of partText.split(/\r?\n/)) {
+      const m = line.trim().match(/^0\s+BFC\s+(?:CERTIFY|NOCERTIFY)\s+(CCW|CW)/i);
+      if (m) return m[1].toLowerCase();
+    }
+    return null;
+  }
+
+  // detNeg = det(累计矩阵) < 0（本层局部空间 → 根空间是否为镜像）
+  function walk(partText, matrix, color, detNeg) {
+    const declaredCW = partWinding(partText) === 'cw';
+    const flip = declaredCW !== detNeg; // true → 反转顶点顺序
+    let invertNext = false;
+    for (const raw of partText.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      const t = line.split(/\s+/);
+      const type = t[0];
+      if (type === '0') {
+        if (/^0\s+BFC\s+INVERTNEXT/i.test(line)) invertNext = true;
+        continue;
+      }
+      if (type === '1') {
+        const refColor = parseInt(t[1], 10);
+        const mStr = t.slice(2, 14).join(' ');
+        const file = t.slice(14).join(' ');
+        const subM = parseMatrix(mStr);
+        if (!subM) { invertNext = false; continue; }
+        const subText = resolvePart(file);
+        if (!subText) {
+          if (invertNext) out.push('0 BFC INVERTNEXT');
+          out.push(`1 ${refColor} ${mStr} ${file}`);
+          stats.unresolved++;
+          invertNext = false;
+          continue;
+        }
+        const resolvedColor = refColor === 16 ? color : refColor;
+        const combined = multiplyMatrix(matrix, subM);
+        const subDetNeg = (det3(combined) < 0) !== invertNext;
+        walk(subText, combined, resolvedColor, subDetNeg);
+        invertNext = false;
+      } else if (type === '3' || type === '4' || type === '2' || type === '5') {
+        const refColor = parseInt(t[1], 10);
+        const resolvedColor = refColor === 16 ? color : refColor;
+        // 2=线(2点)、3=三角(3点)、4=四边形(4点)、5=条件线(4点：2端点+2控制点)
+        const n = type === '3' ? 3 : type === '4' ? 4 : type === '5' ? 4 : 2;
+        const pts = [];
+        for (let i = 0; i < n; i++) {
+          const p = tp(matrix, parseFloat(t[2 + i * 3]), parseFloat(t[3 + i * 3]), parseFloat(t[4 + i * 3]));
+          pts.push(p[0], p[1], p[2]);
+        }
+        if (flip && (type === '3' || type === '4')) {
+          // 反转顶点顺序（三角形 v1v2v3 → v1v3v2；四边形 v1v2v3v4 → v1v4v3v2）
+          const flat = [];
+          for (let i = n - 1; i >= 0; i--) flat.push(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]);
+          out.push(`${type} ${resolvedColor} ${flat.join(' ')}`);
+        } else {
+          out.push(`${type} ${resolvedColor} ${pts.join(' ')}`);
+        }
+        if (type === '3') stats.tri++;
+        else if (type === '4') stats.quad++;
+        else if (type === '2') stats.line++;
+        else stats.cond++;
+      } else {
+        out.push(line);
+      }
+    }
+  }
+
+  walk(text, identityMatrix(), 16, false);
+  // 统一输出为 CCW（已把 CW 面反转），声明 CERTIFY CCW
+  // 关键：必须声明 `0 !LDRAW_ORG Part`。查看器 LDRLoader 的 partsCache 只缓存 type==="Part" 的几何
+  // （sa() 判定），无此声明时 type 默认 "Model" → 每个重复引用都重建几何（O(n²) 边缘检测 × 数千实例 → 卡死）。
+  return { text: '0 !LDRAW_ORG Part\n0 BFC CERTIFY CCW\n' + out.join('\n'), stats };
+}
+
 // ---------- 展平 → 扁平 MPD 文本 + mN.json（匹配参考站结构） ----------
 // 结构：主文件 = 每步一个虚拟子模型引用；虚拟子模型 = 该步叶子零件（世界矩阵）
 function flatten(text) {
@@ -442,4 +540,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { parseMpd, parseLine1, convert, normalizeCase, flatten, flattenLeaves, parseMatrix, identityMatrix, multiplyMatrix, matrixToStr };
+module.exports = { parseMpd, parseLine1, convert, normalizeCase, flatten, flattenLeaves, flattenPart, parseMatrix, identityMatrix, multiplyMatrix, matrixToStr };
